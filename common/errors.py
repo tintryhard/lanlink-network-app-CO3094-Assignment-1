@@ -39,6 +39,7 @@ class ErrorCode(str, Enum):
     CANCELLED_BY_PEER = "CANCELLED_BY_PEER"
     CANCELLED_LOCAL = "CANCELLED_LOCAL"
     INTERNAL = "INTERNAL"
+    NOT_IN_ROOM = "NOT_IN_ROOM"
 
 
 USER_MESSAGES = {
@@ -77,6 +78,7 @@ USER_MESSAGES = {
     ErrorCode.CANCELLED_BY_PEER: "Cancelled by the other side.",
     ErrorCode.CANCELLED_LOCAL: "Cancelled.",
     ErrorCode.INTERNAL: "Something went wrong.",
+    ErrorCode.NOT_IN_ROOM: "You are not in this room.",
 }
 
 

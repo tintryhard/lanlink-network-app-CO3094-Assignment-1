@@ -54,10 +54,15 @@ All chat and file data goes **through the server**: clients never connect to eac
 | `HELLO_ACK` | S→C | `ref_request_id`, `server_name`, `limits` | – |
 | `AUTH` | C→S | `username` | password (UTF-8) |
 | `AUTH_OK` | S→C | `ref_request_id`, `username` | – |
-| `USER_LIST` | C→S / S→C | reply: `ref_request_id` | reply: `{"users":[{username, online, ip, port}]}` |
+| `USER_LIST` | C→S / S→C | request: optional `watch` = true (subscribe to `PRESENCE`); reply: `ref_request_id` | reply: `{"users":[{username, online, ip, port}]}` |
+| `PRESENCE` | S→C push | `username`, `online` (bool) | – |
 | `CHAT_PRIVATE` | C→S / S→C | `recipient`; forwarded copy adds `sender`, `message_id`, `timestamp_ms` | text |
 | `CHAT_PUBLIC` | C→S / S→C | forwarded copy adds `sender`, `message_id`, `timestamp_ms` | text |
-| `CHAT_ACK` | S→C | `ref_request_id`, `message_id`, `timestamp_ms`, `status` = `accepted` | – |
+| `CHAT_ROOM` | C→S / S→C | `room`; forwarded copy adds `sender`, `message_id`, `timestamp_ms` | text |
+| `ROOM_JOIN` / `ROOM_LEAVE` | C→S | `room` | – |
+| `ROOM_INFO` | S→C | `room`; `ref_request_id` when it answers JOIN/LEAVE, none when pushed to other members | `{"members":[username, ...]}` |
+| `HISTORY` | C→S / S→C | request: optional `room`; reply: `ref_request_id` | reply: `{"messages":[{sender, room, text, timestamp_ms}]}` |
+| `CHAT_ACK` | S→C | `ref_request_id`, `message_id`, `timestamp_ms`, `status` = `accepted` or `queued` (recipient offline) | – |
 | `FILE_OFFER` | C→S→C | `transfer_id`, `recipient`, `filename`, `size`, `sha256`, `chunk_size`; forwarded copy adds `sender` | – |
 | `FILE_ACCEPT` / `FILE_REJECT` | C→S→C | `transfer_id` (reject: optional `reason`) | – |
 | `FILE_CHUNK` | C→S→C | `transfer_id`, `seq` | file bytes |
@@ -69,7 +74,11 @@ All chat and file data goes **through the server**: clients never connect to eac
 | `DISCOVER` | UDP C→S | – | – |
 | `SERVER_INFO` | UDP S→C | `ref_request_id`, `server_name`, `port`, `tls` | – |
 
-`PING` and `PONG` exist in the codec but are not used by the CLI.
+| `PING` / `PONG` | C→S / S→C | `PONG`: `ref_request_id` | – |
+
+Clients send `PING` every `heartbeat_interval_s` (15 s). The traffic keeps the server's 45 s idle timer from firing, and a `PONG` that does not arrive within the request timeout closes the client session.
+
+Rooms are created by the first `ROOM_JOIN` and deleted with their history when the last member leaves or disconnects. The server keeps the last 50 public and 50 per-room messages, and up to 50 queued private messages per offline account. All of this is in memory only.
 
 The server stamps `sender`, `message_id` and `timestamp_ms` itself. If a client sends them, the frame is rejected (`SPOOFED_FIELD`).
 
@@ -117,7 +126,7 @@ Alice                        Server                         Bob
   │◄──────── CHAT_ACK(id) ─────│                              │
 ```
 
-If Bob is offline, Alice gets `ERROR RECIPIENT_OFFLINE` instead of `CHAT_ACK`.
+If Bob is offline but has an account, the server queues the message and Alice gets `CHAT_ACK` with `status` = `queued`. The server sends the queue to Bob right after his next `AUTH_OK`, before any newer message. If no account `bob` exists, Alice gets `ERROR RECIPIENT_OFFLINE`. This tells a logged-in user whether an account exists.
 
 **File transfer**
 

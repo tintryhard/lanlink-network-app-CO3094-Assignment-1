@@ -32,6 +32,12 @@ class MessageType(str, Enum):
     PONG = "PONG"
     DISCOVER = "DISCOVER"
     SERVER_INFO = "SERVER_INFO"
+    PRESENCE = "PRESENCE"
+    ROOM_JOIN = "ROOM_JOIN"
+    ROOM_LEAVE = "ROOM_LEAVE"
+    ROOM_INFO = "ROOM_INFO"
+    CHAT_ROOM = "CHAT_ROOM"
+    HISTORY = "HISTORY"
 
 
 def _freeze(value: Any) -> Any:

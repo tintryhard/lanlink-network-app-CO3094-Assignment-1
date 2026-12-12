@@ -107,7 +107,7 @@ def build_file_cancel(transfer_id: str, reason: ErrorCode | None = None) -> Mess
 
 
 def build_ping() -> Message:
-    """Liveness probe (part of the protocol; the CLI does not send it)."""
+    """Liveness probe; clients send it every heartbeat_interval_s and on /ping."""
     return build_message(MessageType.PING)
 
 
@@ -141,16 +141,56 @@ def build_logout(reason: str | None = None) -> Message:
     return build_message(MessageType.LOGOUT, **({"reason": reason} if reason else {}))
 
 
+def _json_bytes(obj: Any) -> bytes:
+    """Canonical compact UTF-8 JSON for list payloads."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
 def build_user_list(users: list[dict[str, Any]] | None = None, *, ref_request_id: str | None = None,
-                    limits: ProtocolLimits = DEFAULT_LIMITS) -> Message:
-    """Build an empty request, or a users response referencing its request ID."""
-    payload = b"" if users is None else json.dumps({"users": users}, ensure_ascii=False,
-                                                   separators=(",", ":"), sort_keys=True).encode("utf-8")
+                    watch: bool = False, limits: ProtocolLimits = DEFAULT_LIMITS) -> Message:
+    """Build an empty request (watch=True also subscribes to PRESENCE), or a users response."""
+    payload = b"" if users is None else _json_bytes({"users": users})
     return build_message(MessageType.USER_LIST, payload, limits=limits,
+                         **({"ref_request_id": ref_request_id} if ref_request_id is not None else {}),
+                         **({"watch": True} if watch else {}))
+
+
+def build_chat_ack(ref_request_id: str, message_id: str, timestamp_ms: int, status: str = "accepted") -> Message:
+    """Server confirms it accepted (or queued for an offline recipient) a chat message."""
+    return build_message(MessageType.CHAT_ACK, ref_request_id=ref_request_id,
+                         message_id=message_id, timestamp_ms=timestamp_ms, status=status)
+
+
+def build_presence(username: str, online: bool) -> Message:
+    """Server push: a user logged in (online=True) or left."""
+    return build_message(MessageType.PRESENCE, username=username, online=online)
+
+
+def build_room_join(room: str) -> Message:
+    """Join a room (created on first join)."""
+    return build_message(MessageType.ROOM_JOIN, room=room)
+
+
+def build_room_leave(room: str) -> Message:
+    """Leave a room (deleted when its last member leaves)."""
+    return build_message(MessageType.ROOM_LEAVE, room=room)
+
+
+def build_room_info(room: str, members: list[str], *, ref_request_id: str | None = None) -> Message:
+    """Server: a room's members, as a reply (ref_request_id) or a push after a change."""
+    return build_message(MessageType.ROOM_INFO, _json_bytes({"members": members}), room=room,
                          **({"ref_request_id": ref_request_id} if ref_request_id is not None else {}))
 
 
-def build_chat_ack(ref_request_id: str, message_id: str, timestamp_ms: int) -> Message:
-    """Server confirms it accepted a chat message (sent to the sender)."""
-    return build_message(MessageType.CHAT_ACK, ref_request_id=ref_request_id,
-                         message_id=message_id, timestamp_ms=timestamp_ms, status="accepted")
+def build_chat_room(room: str, text: str, *, limits: ProtocolLimits = DEFAULT_LIMITS) -> Message:
+    """Chat message for every member of a room."""
+    return build_message(MessageType.CHAT_ROOM, _text_bytes(text), room=room, limits=limits)
+
+
+def build_history(room: str | None = None, messages: list[dict[str, Any]] | None = None, *,
+                  ref_request_id: str | None = None, limits: ProtocolLimits = DEFAULT_LIMITS) -> Message:
+    """Request recent public (or room) messages, or the server's reply carrying them."""
+    payload = b"" if messages is None else _json_bytes({"messages": messages})
+    return build_message(MessageType.HISTORY, payload, limits=limits,
+                         **({"room": room} if room is not None else {}),
+                         **({"ref_request_id": ref_request_id} if ref_request_id is not None else {}))

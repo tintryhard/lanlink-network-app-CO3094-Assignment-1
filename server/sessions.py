@@ -18,6 +18,7 @@ class Connection:
     # field(default_factory=...) gives every record its own Event/set instead of one shared default.
     auth_ready: threading.Event = field(default_factory=threading.Event, repr=False)  # set once AUTH_OK is sent
     transfer_ids: set[str] = field(default_factory=set, repr=False)
+    watch_presence: bool = False  # set by USER_LIST watch=true; receives PRESENCE pushes
 
 
 @dataclass(frozen=True)

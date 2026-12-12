@@ -50,7 +50,8 @@ def test_all_catalogue_directions_are_explicit():
                    else bytes.fromhex(case['payload_hex']))
         kind = case['header']['type']
         if kind in {'HELLO', 'AUTH', 'HELLO_ACK', 'AUTH_OK', 'ERROR', 'CHAT_ACK',
-                    'USER_LIST', 'CHAT_PUBLIC', 'CHAT_PRIVATE', 'FILE_OFFER', 'DISCOVER', 'SERVER_INFO'}:
+                    'USER_LIST', 'CHAT_PUBLIC', 'CHAT_PRIVATE', 'FILE_OFFER', 'DISCOVER', 'SERVER_INFO',
+                    'PRESENCE', 'ROOM_JOIN', 'ROOM_LEAVE', 'ROOM_INFO', 'CHAT_ROOM', 'HISTORY'}:
             permitted = {expected, Direction.ANY}
         else:
             permitted = {Direction.CLIENT_TO_SERVER, Direction.SERVER_TO_CLIENT, Direction.ANY}

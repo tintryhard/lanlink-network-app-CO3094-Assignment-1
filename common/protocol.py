@@ -47,7 +47,7 @@ class ProtocolLimits:
     max_chat_bytes: int = 8 * 1024
     max_user_list_bytes: int = 64 * 1024
     max_datagram_bytes: int = 1024
-    heartbeat_interval_s: int = 15  # advertised in HELLO_ACK; no heartbeat is sent (not in the Spec rubric)
+    heartbeat_interval_s: int = 15  # advertised in HELLO_ACK; clients PING this often
     idle_timeout_s: int = 45
 
     def __post_init__(self) -> None:
@@ -97,7 +97,7 @@ SCHEMAS = {
     MessageType.HELLO_ACK: ("ref_request_id server_name limits", ""),
     MessageType.AUTH: ("username", ""),
     MessageType.AUTH_OK: ("ref_request_id username", ""),
-    MessageType.USER_LIST: ("", ""),
+    MessageType.USER_LIST: ("", "watch"),  # watch=true: also push PRESENCE events
     MessageType.LOGOUT: ("", "reason"),
     MessageType.ERROR: ("code message", "ref_request_id field transfer_id"),
     MessageType.CHAT_PUBLIC: ("", ""),
@@ -114,9 +114,19 @@ SCHEMAS = {
     MessageType.PONG: ("ref_request_id", ""),
     MessageType.DISCOVER: ("", ""),
     MessageType.SERVER_INFO: ("ref_request_id server_name port tls", "host"),
+    MessageType.PRESENCE: ("username online", ""),
+    MessageType.ROOM_JOIN: ("room", ""),
+    MessageType.ROOM_LEAVE: ("room", ""),
+    MessageType.ROOM_INFO: ("room", "ref_request_id"),  # no ref_request_id: pushed after a change
+    MessageType.CHAT_ROOM: ("room", ""),
+    MessageType.HISTORY: ("", "room"),
 }
-CLIENT_ONLY = {MessageType.HELLO, MessageType.AUTH}  # never sent by the server
-SERVER_ONLY = {MessageType.HELLO_ACK, MessageType.AUTH_OK, MessageType.ERROR, MessageType.CHAT_ACK}
+CLIENT_ONLY = {MessageType.HELLO, MessageType.AUTH, MessageType.ROOM_JOIN, MessageType.ROOM_LEAVE}
+SERVER_ONLY = {MessageType.HELLO_ACK, MessageType.AUTH_OK, MessageType.ERROR, MessageType.CHAT_ACK,
+               MessageType.PRESENCE, MessageType.ROOM_INFO}
+CHAT_TYPES = {MessageType.CHAT_PUBLIC, MessageType.CHAT_PRIVATE, MessageType.CHAT_ROOM}
+# Requests whose reply is the same type with a JSON payload (an empty payload means a request).
+LIST_TYPES = {MessageType.USER_LIST, MessageType.HISTORY}
 # Stamped by the server; a client that sends them is trying to spoof another user.
 SERVER_FIELDS = {"sender", "message_id", "timestamp_ms"}
 COMMON_FIELDS = {"version", "type", "request_id", "payload_length"}
@@ -200,7 +210,7 @@ def _effective_direction(kind: MessageType, h: dict[str, Any], direction: Direct
             return Direction.UDP_REQUEST
         if kind == MessageType.SERVER_INFO:
             return Direction.UDP_REPLY
-        if kind in SERVER_ONLY or SERVER_FIELDS.intersection(h) or (kind == MessageType.USER_LIST and h["payload_length"]):
+        if kind in SERVER_ONLY or SERVER_FIELDS.intersection(h) or (kind in LIST_TYPES and h["payload_length"]):
             return Direction.SERVER_TO_CLIENT
         return Direction.CLIENT_TO_SERVER
     return direction
@@ -240,9 +250,10 @@ def _validate_header(h: dict[str, Any], limits: ProtocolLimits, direction: Direc
     required = COMMON_FIELDS | set(required_text.split())
     optional = set(optional_text.split())
     if d == Direction.SERVER_TO_CLIENT:
-        if kind == MessageType.USER_LIST:
+        if kind in LIST_TYPES:
             required.add("ref_request_id")
-        if kind in {MessageType.CHAT_PUBLIC, MessageType.CHAT_PRIVATE}:
+            optional.discard("watch")
+        if kind in CHAT_TYPES:
             required |= SERVER_FIELDS
         if kind == MessageType.FILE_OFFER:
             required.add("sender")
@@ -256,15 +267,15 @@ def _validate_header(h: dict[str, Any], limits: ProtocolLimits, direction: Direc
             raise ProtocolError(ErrorCode.INVALID_FIELD, f"Invalid {name}")
     _integer(h["payload_length"], "payload_length")
     ceiling = max_payload_for(kind, limits)
-    if kind == MessageType.USER_LIST and d == Direction.CLIENT_TO_SERVER:
+    if kind in LIST_TYPES and d == Direction.CLIENT_TO_SERVER:
         ceiling = 0
     if h["payload_length"] > ceiling:
         raise ProtocolError(ErrorCode.PAYLOAD_TOO_LARGE)
-    if kind in {MessageType.AUTH, MessageType.CHAT_PUBLIC, MessageType.CHAT_PRIVATE, MessageType.FILE_CHUNK} and h["payload_length"] == 0:
+    if kind in CHAT_TYPES | {MessageType.AUTH, MessageType.FILE_CHUNK, MessageType.ROOM_INFO} and h["payload_length"] == 0:
         raise ProtocolError(ErrorCode.BAD_PAYLOAD)
-    if kind == MessageType.USER_LIST and d == Direction.SERVER_TO_CLIENT and not h["payload_length"]:
+    if kind in LIST_TYPES and d == Direction.SERVER_TO_CLIENT and not h["payload_length"]:
         raise ProtocolError(ErrorCode.BAD_PAYLOAD)
-    for name in ("username", "sender", "recipient"):
+    for name in ("username", "sender", "recipient", "room"):
         if name in h:
             _username(h[name], name)
     for name, maximum in {"client_name": 64, "client_version": 32, "server_name": 64,
@@ -285,7 +296,7 @@ def _validate_header(h: dict[str, Any], limits: ProtocolLimits, direction: Direc
         _integer(h["chunk_size"], "chunk_size", 1, limits.max_chunk_bytes)
     if "port" in h:
         _integer(h["port"], "port", 1, 65535)
-    for name in ("ok", "tls"):
+    for name in ("ok", "tls", "online", "watch"):
         if name in h and type(h[name]) is not bool:
             raise ProtocolError(ErrorCode.INVALID_FIELD, f"{name} must be bool")
     for name, pattern in (("transfer_id", TRANSFER_RE), ("sha256", HASH_RE)):
@@ -312,7 +323,8 @@ def _validate_header(h: dict[str, Any], limits: ProtocolLimits, direction: Direc
             ErrorCode(h["reason"])
         except ValueError:
             raise ProtocolError(ErrorCode.INVALID_FIELD, "Invalid cancellation reason") from None
-    if kind == MessageType.CHAT_ACK and h["status"] != "accepted":
+    # queued: the recipient is offline; the server delivers the message at their next login.
+    if kind == MessageType.CHAT_ACK and h["status"] not in {"accepted", "queued"}:
         raise ProtocolError(ErrorCode.INVALID_FIELD, "Unknown acknowledgement status")
     # ok=False must carry an error_code, and ok=True must not.
     if kind == MessageType.FILE_RESULT and ((not h["ok"]) != ("error_code" in h)):
@@ -361,13 +373,17 @@ def validate_message(header: Mapping[str, Any], payload: bytes, limits: Protocol
         raise ProtocolError(ErrorCode.BAD_PAYLOAD)
     if len(payload) != h["payload_length"]:
         raise ProtocolError(ErrorCode.PAYLOAD_LENGTH_MISMATCH)
-    if kind in {MessageType.AUTH, MessageType.CHAT_PUBLIC, MessageType.CHAT_PRIVATE}:
+    if kind in CHAT_TYPES | {MessageType.AUTH}:
         try:
             payload.decode("utf-8", errors="strict")
         except UnicodeError:
             raise ProtocolError(ErrorCode.BAD_PAYLOAD, "Invalid UTF-8 payload") from None
     if kind == MessageType.USER_LIST and payload:
         _validate_users(payload)
+    if kind == MessageType.ROOM_INFO:
+        _validate_members(payload)
+    if kind == MessageType.HISTORY and payload:
+        _validate_history(payload)
     return Message(h, payload)
 
 
@@ -382,8 +398,10 @@ def check_frame_prefix(header_len: int, limits: ProtocolLimits = DEFAULT_LIMITS)
 def max_payload_for(msg_type: MessageType, limits: ProtocolLimits = DEFAULT_LIMITS) -> int:
     """Return per-message application payload ceiling."""
     return {MessageType.AUTH: 256, MessageType.CHAT_PUBLIC: limits.max_chat_bytes,
-            MessageType.CHAT_PRIVATE: limits.max_chat_bytes, MessageType.FILE_CHUNK: limits.max_chunk_bytes,
-            MessageType.USER_LIST: limits.max_user_list_bytes}.get(msg_type, 0)
+            MessageType.CHAT_PRIVATE: limits.max_chat_bytes, MessageType.CHAT_ROOM: limits.max_chat_bytes,
+            MessageType.FILE_CHUNK: limits.max_chunk_bytes, MessageType.USER_LIST: limits.max_user_list_bytes,
+            MessageType.ROOM_INFO: limits.max_user_list_bytes,
+            MessageType.HISTORY: limits.max_user_list_bytes}.get(msg_type, 0)
 
 
 def _validate_users(payload: bytes) -> None:
@@ -407,6 +425,39 @@ def _validate_users(payload: bytes) -> None:
                 _integer(user["port"], "port", 1, 65535)
     except (ProtocolError, ValueError):
         raise ProtocolError(ErrorCode.BAD_PAYLOAD, "Invalid USER_LIST payload") from None
+
+
+def _validate_members(payload: bytes) -> None:
+    """Check the ROOM_INFO payload: {"members": [username, ...]} without duplicates."""
+    try:
+        obj = _json(payload)
+        if not isinstance(obj, dict) or set(obj) != {"members"} or not isinstance(obj["members"], list):
+            raise ProtocolError(ErrorCode.BAD_PAYLOAD)
+        for name in obj["members"]:
+            _username(name, "member")
+        if len(set(obj["members"])) != len(obj["members"]):
+            raise ProtocolError(ErrorCode.BAD_PAYLOAD)
+    except ProtocolError:
+        raise ProtocolError(ErrorCode.BAD_PAYLOAD, "Invalid ROOM_INFO payload") from None
+
+
+def _validate_history(payload: bytes) -> None:
+    """Check the HISTORY payload: {"messages": [{sender, room, text, timestamp_ms}, ...]}."""
+    try:
+        obj = _json(payload)
+        if not isinstance(obj, dict) or set(obj) != {"messages"} or not isinstance(obj["messages"], list):
+            raise ProtocolError(ErrorCode.BAD_PAYLOAD)
+        for item in obj["messages"]:
+            if not isinstance(item, dict) or set(item) != {"sender", "room", "text", "timestamp_ms"}:
+                raise ProtocolError(ErrorCode.BAD_PAYLOAD)
+            _username(item["sender"], "sender")
+            if item["room"] is not None:
+                _username(item["room"], "room")
+            if not isinstance(item["text"], str) or not item["text"]:
+                raise ProtocolError(ErrorCode.BAD_PAYLOAD)
+            _integer(item["timestamp_ms"], "timestamp_ms")
+    except ProtocolError:
+        raise ProtocolError(ErrorCode.BAD_PAYLOAD, "Invalid HISTORY payload") from None
 
 
 class FrameDecoder:

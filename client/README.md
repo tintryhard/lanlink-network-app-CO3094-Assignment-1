@@ -31,4 +31,5 @@
 - **stdin** is read with `os.read`, one byte at a time, so the program can exit cleanly while the input thread waits for a line.
 - **GUI threads.** Tk widgets may only be touched by the Tk thread. `ChatWindow` passes `events.put` as every `PrivateChatClient` callback. `poll()` drains that queue every 100 ms. Requests such as sending a message run on the Tk thread and wait at most `timeout` (5 s).
 - **GUI transfer bar.** It appears once the peer accepts and stays at 100 % for 1 s after the end. A `FILE_REJECT` or transfer `ERROR` has no final snapshot, so the bar is hidden when that message arrives.
-- **GUI user list.** The server never pushes user changes, so the GUI asks for `USER_LIST` every 3 s.
+- **GUI user list.** The GUI asks for `USER_LIST` once with `watch` = true; after that the server pushes a `PRESENCE` event for each login and logout.
+- **Heartbeat.** `PrivateChatClient` sends `PING` every `heartbeat_interval_s`; a missing `PONG` closes the session.

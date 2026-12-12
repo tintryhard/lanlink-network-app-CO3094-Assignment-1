@@ -5,13 +5,14 @@ the selected conversation in the middle, and a message box at the bottom.
 It reuses the CLI's building blocks (open_connection, authenticate, discover_servers,
 PrivateChatClient); only the window code is new.
 """
+import json
 import queue
 import socket
 import ssl
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from common.errors import LanLinkError
 from common.handshake import initiate_hello
@@ -23,8 +24,9 @@ from client.discovery import discover_servers
 from client.private_chat import PrivateChatClient
 
 EVERYONE = 'everyone'    # conversation key of the public channel
+ROOM = '# '              # room keys are '# ' + name; usernames contain no space, so keys never clash
 POLL_MS = 100            # how often the window drains the event queue
-USERS_REFRESH_MS = 3000  # the server never pushes user changes, so ask every 3 s
+PING_MS = 10000          # how often the status line measures the round-trip time
 PROGRESS_HIDE_MS = 1000  # keep a finished bar on screen, so even a fast transfer is seen
 # Errors a button can raise; they are shown in a dialog instead of crashing the window.
 ACTION_ERRORS = (LanLinkError, OSError, ValueError, EOFError)
@@ -236,8 +238,9 @@ class ChatWindow:
     callback only puts the item on self.events. The Tk thread drains that queue every
     POLL_MS (see poll) and updates the widgets.
 
-    Conversations: EVERYONE for public chat, otherwise the other user's name. Each one
-    keeps its own history, so switching in the sidebar redraws the message area.
+    Conversations: EVERYONE for public chat, ROOM + name for a room, otherwise the other
+    user's name. Each one keeps its own history, so switching in the sidebar redraws the
+    message area. The user list is pushed by the server (PRESENCE), not polled.
     """
 
     def __init__(self, root: tk.Tk, transport: SocketTransport, username: str, status: str) -> None:
@@ -252,6 +255,8 @@ class ChatWindow:
         self.history: dict[str, list[tuple[str | None, str, str]]] = {EVERYONE: []}
         self.unread: dict[str, int] = {}
         self.online: list[str] = []
+        self.rooms: dict[str, list[str]] = {}  # joined room -> its members
+        self.server = status  # host:port, shown with the latest ping time
         self.current = EVERYONE
         self.sidebar_keys: list[str] = []  # conversation shown at each sidebar row
         self.transfer_peer: dict[str, str] = {}  # transfer_id -> conversation it belongs to
@@ -268,8 +273,12 @@ class ChatWindow:
         side.pack_propagate(False)
         tk.Label(side, text='LanLink', bg=SIDEBAR, fg='white', font=('Segoe UI', 14, 'bold'),
                  anchor='w', padx=14, pady=12).pack(fill='x')
-        tk.Label(side, text='CHATS', bg=SIDEBAR, fg=MUTED, font=SMALL,
-                 anchor='w', padx=14).pack(fill='x')
+        chats = tk.Frame(side, bg=SIDEBAR, padx=14)
+        chats.pack(fill='x')
+        tk.Label(chats, text='CHATS', bg=SIDEBAR, fg=MUTED, font=SMALL).pack(side='left')
+        join = tk.Label(chats, text='+ Room', bg=SIDEBAR, fg='#00a8fc', font=SMALL, cursor='hand2')
+        join.pack(side='right')
+        join.bind('<Button-1>', lambda _event: self.join_room())
         self.sidebar = tk.Listbox(side, bg=SIDEBAR, fg=TEXT, font=FONT, relief='flat',
                                   highlightthickness=0, borderwidth=0, activestyle='none',
                                   selectbackground=HOVER, selectforeground='white',
@@ -289,9 +298,13 @@ class ChatWindow:
         # Main area: header, messages, transfer bar, message box.
         main = tk.Frame(root, bg=MAIN)
         main.pack(side='left', fill='both', expand=True)
-        self.header = tk.Label(main, bg=MAIN, fg='white', font=('Segoe UI', 12, 'bold'),
+        top = tk.Frame(main, bg=MAIN)
+        top.pack(fill='x')
+        self.header = tk.Label(top, bg=MAIN, fg='white', font=('Segoe UI', 12, 'bold'),
                                anchor='w', padx=16, pady=12)
-        self.header.pack(fill='x')
+        self.header.pack(side='left', fill='x', expand=True)
+        self.leave = tk.Label(top, text='Leave room', bg=MAIN, fg=DANGER, font=SMALL, cursor='hand2', padx=16)
+        self.leave.bind('<Button-1>', lambda _event: self.leave_room())  # packed by show() for rooms
         tk.Frame(main, bg=FIELD, height=1).pack(fill='x')
         self.log = tk.Text(main, height=10, bg=MAIN, fg=TEXT, font=FONT, relief='flat', wrap='word',
                            padx=16, pady=10, highlightthickness=0, state='disabled', cursor='arrow')
@@ -335,8 +348,10 @@ class ChatWindow:
                                         on_disconnect=lambda: self.events.put(None),
                                         transfer_events=self.events, on_progress=self.events.put)
         root.protocol('WM_DELETE_WINDOW', self.quit)
+        self.load_history(EVERYONE, None)
         self.refresh_users()
         self.show(EVERYONE)
+        self.measure_ping()
         root.after(POLL_MS, self.poll)
 
     # --- conversations -------------------------------------------------------
@@ -369,8 +384,13 @@ class ChatWindow:
     def show(self, conversation: str) -> None:
         """Open a conversation: redraw its history and clear its unread count."""
         self.current = conversation
+        self.history.setdefault(conversation, [])  # so the sidebar lists it
         self.unread.pop(conversation, None)
-        self.header.configure(text='# everyone' if conversation == EVERYONE else f'@ {conversation}')
+        self.header.configure(text=self.title(conversation))
+        if conversation.startswith(ROOM):
+            self.leave.pack(side='right')
+        else:
+            self.leave.pack_forget()
         self.place_hint()
         self.log.configure(state='normal')
         self.log.delete('1.0', 'end')
@@ -381,29 +401,42 @@ class ChatWindow:
             previous = line[0]
         self.draw_sidebar()
 
+    def title(self, conversation: str) -> str:
+        """Header text: '# everyone', '# room (3 members)' or '@ user'."""
+        if conversation == EVERYONE:
+            return '# everyone'
+        if conversation.startswith(ROOM):
+            members = self.rooms.get(conversation[len(ROOM):], [])
+            return f'# {conversation[len(ROOM):]}  ·  {len(members)} members: {", ".join(members)}'
+        return f'@ {conversation}'
+
     def place_hint(self) -> None:
-        """Show 'Message #everyone' (or '@user') in the message box while it is empty."""
+        """Show 'Message #everyone' (or '#room', '@user') in the message box while it is empty."""
         if self.text.get():
             self.hint.place_forget()
         else:
-            target = '#everyone' if self.current == EVERYONE else f'@{self.current}'
+            target = ('#everyone' if self.current == EVERYONE else
+                      f'#{self.current[len(ROOM):]}' if self.current.startswith(ROOM) else f'@{self.current}')
             self.hint.configure(text=f'Message {target}')
             self.hint.place(x=46, rely=0.5, anchor='w')
 
     def draw_sidebar(self) -> None:
-        """Redraw the conversation list: the channel, then every known user."""
-        known = [name for name in self.history if name != EVERYONE]
+        """Redraw the conversation list: the channel, joined rooms, then every known user."""
+        known = [name for name in self.history if name != EVERYONE and not name.startswith(ROOM)]
         users = sorted(set(self.online) | set(known))
-        self.sidebar_keys = [EVERYONE] + users
+        self.sidebar_keys = [EVERYONE] + [ROOM + room for room in sorted(self.rooms)] + users
         self.sidebar.delete(0, 'end')
         for index, key in enumerate(self.sidebar_keys):
-            label = '#  everyone' if key == EVERYONE else f'{"●" if key in self.online else "○"}  {key}'
+            if key == EVERYONE or key.startswith(ROOM):
+                label = f'#  {key[len(ROOM):] if key != EVERYONE else EVERYONE}'
+            else:
+                label = f'{"●" if key in self.online else "○"}  {key}'
             if self.unread.get(key):
                 label += f'   ({self.unread[key]})'
             self.sidebar.insert('end', label)
-            if key != EVERYONE and key not in self.online:
-                self.sidebar.itemconfig(index, fg=MUTED)  # offline
-            elif key != EVERYONE:
+            if key in users and key not in self.online:
+                self.sidebar.itemconfig(index, fg=MUTED)  # offline: messages are queued for them
+            elif key in users:
                 self.sidebar.itemconfig(index, fg=ONLINE if not self.unread.get(key) else 'white')
         self.sidebar.selection_set(self.sidebar_keys.index(self.current))
 
@@ -416,37 +449,88 @@ class ChatWindow:
     # --- actions -------------------------------------------------------------
 
     def refresh_users(self) -> None:
-        """Ask the server for USER_LIST and redraw the sidebar."""
-        if not self.connected:
-            return
+        """Get USER_LIST once and subscribe to PRESENCE; later changes arrive in poll()."""
         try:
-            users = self.client.users()
+            users = self.client.users(watch=True)
         except ACTION_ERRORS:
             return  # A lost connection is reported by poll() through the None event.
         self.online = [user['username'] for user in users if user['username'] != self.username]
         self.draw_sidebar()
-        self.root.after(USERS_REFRESH_MS, self.refresh_users)
+
+    def measure_ping(self) -> None:
+        """Show the round-trip time next to the server address, every PING_MS."""
+        if not self.connected:
+            return
+        try:
+            self.status.configure(text=f'{self.server} · {self.client.ping():.0f} ms')
+        except ACTION_ERRORS:
+            return
+        self.root.after(PING_MS, self.measure_ping)
+
+    def load_history(self, conversation: str, room: str | None) -> None:
+        """Fill a conversation with the server's recent messages (public chat or a room)."""
+        try:
+            messages = self.client.history(room)
+        except ACTION_ERRORS:
+            return
+        for item in messages:
+            stamp = time.strftime('%H:%M', time.localtime(item['timestamp_ms'] / 1000))
+            self.add(conversation, item['sender'], item['text'], stamp)
+
+    def join_room(self) -> None:
+        """'+ Room': ask for a name, join (or create) the room and open it with its history."""
+        room = simpledialog.askstring('Join room', 'Room name (no spaces):', parent=self.root)
+        if not room or not self.connected:
+            return
+        room = room.strip()
+        try:
+            self.rooms[room] = self.client.join_room(room)
+        except ACTION_ERRORS as error:
+            messagebox.showerror('Join room', str(error))
+            return
+        key = ROOM + room
+        if key not in self.history:
+            self.history[key] = []
+            self.load_history(key, room)
+        self.show(key)
+
+    def leave_room(self) -> None:
+        """'Leave room' in the header: leave the open room and return to #everyone."""
+        room = self.current[len(ROOM):]
+        try:
+            self.client.leave_room(room)
+        except ACTION_ERRORS as error:
+            messagebox.showerror('Leave room', str(error))
+            return
+        self.rooms.pop(room, None)
+        self.history.pop(ROOM + room, None)
+        self.unread.pop(ROOM + room, None)
+        self.show(EVERYONE)
 
     def send_chat(self) -> None:
-        """Send the typed text to the open conversation: public or private."""
+        """Send the typed text to the open conversation: public, room or private."""
         text = self.text.get().strip()
         if not text or not self.connected:
             return
         try:
             if self.current == EVERYONE:
-                self.client.send_public(text)
+                ack = self.client.send_public(text)
+            elif self.current.startswith(ROOM):
+                ack = self.client.send_room(self.current[len(ROOM):], text)
             else:
-                self.client.send_private(self.current, text)
+                ack = self.client.send_private(self.current, text)
         except ACTION_ERRORS as error:
             messagebox.showerror('Message not sent', str(error))
             return
         self.text.set('')
         self.add(self.current, self.username, text)
+        if ack.header['status'] == 'queued':
+            self.add(self.current, None, f'{self.current} is offline; delivered at their next login.')
 
     def send_file(self) -> None:
         """The + button: offer a file to the user of the open conversation."""
         recipient = self.current
-        if recipient == EVERYONE or not self.connected:
+        if recipient == EVERYONE or recipient.startswith(ROOM) or not self.connected:
             messagebox.showinfo('Send file', 'Select a user first.')
             return
         path = filedialog.askopenfilename(title=f'Send file to {recipient}')
@@ -492,11 +576,31 @@ class ChatWindow:
                 self.add(self.current, None, 'Disconnected.')
             elif isinstance(item, TransferSnapshot):
                 self.handle_progress(item)
-            elif item.type in {MessageType.CHAT_PRIVATE, MessageType.CHAT_PUBLIC}:
+            elif item.type in {MessageType.CHAT_PRIVATE, MessageType.CHAT_PUBLIC, MessageType.CHAT_ROOM}:
                 sender = item.header['sender']
-                conversation = EVERYONE if item.type == MessageType.CHAT_PUBLIC else sender
+                conversation = {MessageType.CHAT_PUBLIC: EVERYONE,
+                                MessageType.CHAT_ROOM: ROOM + item.header.get('room', '')}.get(item.type, sender)
                 stamp = time.strftime('%H:%M', time.localtime(item.header['timestamp_ms'] / 1000))
                 self.add(conversation, sender, item.payload.decode('utf-8'), stamp)
+            elif item.type == MessageType.PRESENCE:
+                name, online = item.header['username'], item.header['online']
+                self.online = sorted((set(self.online) | {name}) if online else (set(self.online) - {name}))
+                self.draw_sidebar()
+                if name in self.history:  # tell an open private chat that the peer came or went
+                    self.add(name, None, f'{name} is {"online" if online else "offline"}.')
+            elif item.type == MessageType.ROOM_INFO:
+                room = item.header['room']
+                if room in self.rooms:
+                    members = json.loads(item.payload)['members']
+                    joined = set(members) - set(self.rooms[room])
+                    left = set(self.rooms[room]) - set(members)
+                    self.rooms[room] = members
+                    for name in sorted(joined):
+                        self.add(ROOM + room, None, f'{name} joined.')
+                    for name in sorted(left):
+                        self.add(ROOM + room, None, f'{name} left.')
+                    if self.current == ROOM + room:
+                        self.header.configure(text=self.title(self.current))
             elif item.type == MessageType.FILE_OFFER:
                 sender = item.header['sender']
                 self.transfer_peer[item.header['transfer_id']] = sender

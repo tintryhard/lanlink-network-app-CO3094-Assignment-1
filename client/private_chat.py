@@ -15,13 +15,16 @@ import json
 import queue
 import socket
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
 from common.errors import ErrorCode, LanLinkError, ProtocolError, TransferError
 from common.models import Message, MessageType, TransferSnapshot
-from common.builders import (build_chat_private, build_chat_public, build_file_accept,
-                             build_file_reject, build_logout, build_user_list)
+from common.builders import (build_chat_private, build_chat_public, build_chat_room, build_file_accept,
+                             build_file_reject, build_history, build_logout, build_ping, build_room_join,
+                             build_room_leave, build_user_list)
+from common.protocol import CHAT_TYPES
 from common.transport import SocketTransport
 from transfer.receiver import IncomingOffer, Receiver
 from transfer.sender import SendSession, inspect_file
@@ -29,6 +32,8 @@ from transfer.sender import SendSession, inspect_file
 FILE_TYPES = {MessageType.FILE_OFFER, MessageType.FILE_ACCEPT, MessageType.FILE_REJECT,
               MessageType.FILE_CHUNK, MessageType.FILE_END, MessageType.FILE_RESULT,
               MessageType.FILE_CANCEL}
+# Server pushes that are not replies; they go to on_message (ROOM_INFO only without ref_request_id).
+PUSH_TYPES = CHAT_TYPES | {MessageType.PRESENCE, MessageType.ROOM_INFO}
 
 
 class PrivateChatClient:
@@ -41,10 +46,12 @@ class PrivateChatClient:
                  on_disconnect: Callable[[], None] | None = None,
                  transfer_events: queue.Queue | None = None,
                  on_progress: Callable[[TransferSnapshot], None] | None = None,
-                 download_dir: Path | str = 'downloads') -> None:
+                 download_dir: Path | str = 'downloads', heartbeat: float | None = None) -> None:
         """Take over an authenticated transport and start the reader thread.
 
-        on_message: called for each incoming chat (on the reader thread).
+        on_message: called for each chat, PRESENCE and pushed ROOM_INFO (on the reader thread).
+        heartbeat: seconds between PINGs (default: the limits' heartbeat_interval_s; 0 = off).
+        A PING without a PONG within `timeout` closes the connection.
         on_disconnect: called once when the connection ends.
         transfer_events: queue for file events; a new bounded queue if not given.
         on_progress: called with progress snapshots of running transfers.
@@ -69,6 +76,21 @@ class PrivateChatClient:
         self._cleanup_done = threading.Event()
         self._reader = threading.Thread(target=self._read_loop, name='lanlink-client-reader')
         self._reader.start()
+        interval = transport.limits.heartbeat_interval_s if heartbeat is None else heartbeat
+        if interval > 0:
+            threading.Thread(target=self._heartbeat, args=(interval,), daemon=True,
+                             name='lanlink-heartbeat').start()
+
+    def _heartbeat(self, interval: float) -> None:
+        """Heartbeat thread: PING every `interval` s so the server's idle timer never fires.
+
+        A missing PONG makes _request close the connection, so a dead server is noticed.
+        """
+        while not self._stopped.wait(interval):
+            try:
+                self.ping()
+            except (LanLinkError, OSError, EOFError):
+                return  # The connection is closed; on_disconnect reports it.
 
     def _close_with_error(self, error: BaseException) -> None:
         """Close the connection once and release everything waiting on it.
@@ -125,7 +147,7 @@ class PrivateChatClient:
                     continue  # Idle reader; decoder retains any incomplete frame.
                 if message is None:
                     raise EOFError('Server disconnected')
-                if message.type in {MessageType.CHAT_PRIVATE, MessageType.CHAT_PUBLIC}:
+                if message.type in PUSH_TYPES and 'ref_request_id' not in message.header:
                     self.on_message(message)
                     continue
                 if (message.type in FILE_TYPES
@@ -302,10 +324,35 @@ class PrivateChatClient:
         self._pop_pending_offer(transfer_id)
         self._send_or_close(build_file_reject(transfer_id, reason))
 
-    def users(self) -> list[dict[str, Any]]:
-        """Ask the server for the online users (list of {username, online, ip, port})."""
-        reply = self._request(build_user_list(), MessageType.USER_LIST)
+    def users(self, *, watch: bool = False) -> list[dict[str, Any]]:
+        """Ask the server for the online users (list of {username, online, ip, port}).
+
+        watch=True also subscribes to PRESENCE pushes (delivered to on_message).
+        """
+        reply = self._request(build_user_list(watch=watch), MessageType.USER_LIST)
         return json.loads(reply.payload)['users']
+
+    def ping(self) -> float:
+        """Send PING and return the round-trip time in milliseconds."""
+        start = time.perf_counter()
+        self._request(build_ping(), MessageType.PONG)
+        return (time.perf_counter() - start) * 1000
+
+    def send_room(self, room: str, text: str) -> Message:
+        """Send a message to every member of a room you joined; returns the CHAT_ACK."""
+        return self._request(build_chat_room(room, text), MessageType.CHAT_ACK)
+
+    def join_room(self, room: str) -> list[str]:
+        """Join (or create) a room; returns its members."""
+        return json.loads(self._request(build_room_join(room), MessageType.ROOM_INFO).payload)['members']
+
+    def leave_room(self, room: str) -> list[str]:
+        """Leave a room; returns the members left in it."""
+        return json.loads(self._request(build_room_leave(room), MessageType.ROOM_INFO).payload)['members']
+
+    def history(self, room: str | None = None) -> list[dict[str, Any]]:
+        """Recent public (or room) messages, oldest first: {sender, room, text, timestamp_ms}."""
+        return json.loads(self._request(build_history(room), MessageType.HISTORY).payload)['messages']
 
     def logout(self) -> None:
         """Send LOGOUT, wait for the server to close the connection, then clean up."""

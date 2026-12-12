@@ -12,7 +12,11 @@ It has no HTTP framework, no WebSockets and no third-party runtime packages.
 | Handshake | `HELLO` → `HELLO_ACK` |
 | Many clients at once | One server thread per client (default limit 64) |
 | Login and user list | Salted PBKDF2 passwords; the server tracks each user's IP and port |
-| Chat | Private `/msg USER TEXT` and public `/all TEXT`, each confirmed by `CHAT_ACK` |
+| Chat | Private `/msg USER TEXT`, public `/all TEXT` and room `/room ROOM TEXT`, each confirmed by `CHAT_ACK` |
+| Rooms | `/join ROOM` creates or joins a group; members see joins and leaves |
+| Offline messages | A private message to an offline account is queued and delivered at its next login |
+| History | `/history [ROOM]` shows the last 50 public or room messages |
+| Presence and heartbeat | The server pushes logins and logouts; clients `PING` every 15 s (`/ping` shows the RTT) |
 | File transfer | Offer → accept → 64 KiB chunks → SHA-256 check; any file type, up to 100 MiB |
 | Resilience | Timeouts, disconnects and broken pipes end only that client's session and transfers |
 | Security | TLS 1.2+ (stdlib `ssl`); without TLS the app only runs on localhost |
@@ -112,7 +116,9 @@ python -m client.gui
 ```
 
 - **Login.** Fill in username, password and the server address. **Scan LAN** runs the same UDP discovery as `--discover` and fills in the address. For a LAN, tick **Use TLS** and pick `server.crt`.
-- **Chat.** The sidebar lists `# everyone` (public chat) and one conversation per user (● online, ○ offline, `(N)` unread). Each conversation keeps its own history.
+- **Chat.** The sidebar lists `# everyone` (public chat), joined rooms and one conversation per user (● online, ○ offline, `(N)` unread). The user list updates as soon as someone logs in or out. Messages to an offline user are delivered at their next login.
+- **Rooms.** **+ Room** joins or creates a room and loads its recent messages; **Leave room** in the header leaves it. Public chat also opens with its recent messages.
+- **Status.** Under your name: the server address and the last ping time.
 - **Files.** The **+** button offers a file to the user of the open conversation. Incoming offers open an Accept/Reject dialog, and a progress bar shows running transfers.
 
 Tkinter is part of the standard library. On Debian/Ubuntu it is packaged separately: `sudo apt install python3-tk`.
@@ -124,6 +130,10 @@ On Linux the GUI turns off the X input method, so keys go straight into the fiel
 |---|---|
 | `/msg USER TEXT` | Private message |
 | `/all TEXT` | Message to every other online user |
+| `/join ROOM` / `/leave ROOM` | Join (or create) / leave a room |
+| `/room ROOM TEXT` | Message to the other members of a room |
+| `/history [ROOM]` | Last 50 public (or room) messages |
+| `/ping` | Round-trip time to the server |
 | `/offer USER PATH` | Offer a file; it is sent once the user accepts |
 | `/accept ID` / `/reject ID [REASON]` | Answer an incoming offer; received files go to `downloads/` |
 | `/users` or Enter | Show the online users |

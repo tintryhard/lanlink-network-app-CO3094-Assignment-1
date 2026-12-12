@@ -86,11 +86,10 @@ def test_alice_bob_metadata_ack_and_charlie_isolation(accounts):
         assert record.transport.connection is record.socket
 
 
-@pytest.mark.parametrize('recipient', ['bob', 'unknown'])
-def test_offline_returns_error_and_preserves_sender(accounts, recipient):
+def test_unknown_recipient_returns_error_and_preserves_sender(accounts):
     with running(credentials=accounts[0]) as server, ExitStack() as stack:
         _, alice = login(stack, server, accounts, 'alice')
-        exchange_error(alice, build_chat_private(recipient, 'hello'), ErrorCode.RECIPIENT_OFFLINE)
+        exchange_error(alice, build_chat_private('unknown', 'hello'), ErrorCode.RECIPIENT_OFFLINE)
         assert request_users(alice)[0]['username'] == 'alice'
 
 
@@ -401,9 +400,8 @@ def test_recipient_disconnect_does_not_break_sender(accounts):
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
         connection.close()
         wait_until(lambda: 'bob' not in server.users())
-        with pytest.raises(LanLinkError) as error:
-            alice.send_private('bob', 'after reset')
-        assert error.value.code == ErrorCode.RECIPIENT_OFFLINE
+        # bob's account exists, so the message waits for his next login.
+        assert alice.send_private('bob', 'after reset').header['status'] == 'queued'
         assert alice.users()[0]['username'] == 'alice'
 
 

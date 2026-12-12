@@ -59,6 +59,10 @@ class CredentialStore:
         matches = hmac.compare_digest(actual, expected)  # constant-time comparison
         return matches and username in self._users
 
+    def has_user(self, username: str) -> bool:
+        """True if an account exists (used to queue messages for offline users)."""
+        return username in self._users
+
 
 def save_user(path: str | Path, username: str, password: str) -> None:
     """Create/update a local account using an atomic file replacement."""

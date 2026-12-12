@@ -9,12 +9,13 @@ import threading
 
 from common.errors import LanLinkError, ProtocolError
 from common.handshake import initiate_hello
-from common.models import Message, MessageType, TransferSnapshot
+from common.models import Message, TransferSnapshot
 from common.protocol import Direction
 from common.transport import SocketTransport
 from client.connection import authenticate, connect_hello, open_connection
 from client.discovery import discover_servers
-from client.display import describe_file_event, describe_transfer_end, format_progress, format_users
+from client.display import (describe_file_event, describe_push, describe_transfer_end, format_history,
+                            format_progress, format_users)
 from client.private_chat import PrivateChatClient
 
 
@@ -61,10 +62,8 @@ def login_cli(host: str, port: int, username: str, timeout: float, cafile: str |
         print(f'Authenticated as {username}')
 
         def display(message: Message) -> None:
-            """Reader thread: print an incoming chat as [sender -> recipient] text."""
-            recipient = 'all' if message.type == MessageType.CHAT_PUBLIC else username
-            print(f'\n[{message.header["sender"]} -> {recipient}] '
-                  f'{message.payload.decode("utf-8")}', flush=True)
+            """Reader thread: print a chat as [HH:MM] [sender -> target] text, or a presence/room event."""
+            print(f'\n{describe_push(message, username)}', flush=True)
 
         # Everything the main loop handles: typed lines (str), file events (Message or
         # final TransferSnapshot), an input error, or None when disconnected.
@@ -110,9 +109,10 @@ def login_cli(host: str, port: int, username: str, timeout: float, cafile: str |
                                    on_disconnect=notify_disconnect, transfer_events=commands,
                                    on_progress=show_progress)
         try:
-            print(format_users(client.users(), username))
-            help_text = ('Commands: /msg USER TEXT, /all TEXT, /offer USER PATH, '
-                         '/accept ID, /reject ID [REASON], /users (or Enter), /logout')
+            print(format_users(client.users(watch=True), username))
+            help_text = ('Commands: /msg USER TEXT, /all TEXT, /join ROOM, /leave ROOM, /room ROOM TEXT, '
+                         '/history [ROOM], /ping, /offer USER PATH, /accept ID, /reject ID [REASON], '
+                         '/users (or Enter), /logout')
             print(help_text)
             # Only this daemon reads stdin. Raw reads avoid a buffered-stdin lock
             # preventing interpreter exit while it waits for an unfinished line.
@@ -145,7 +145,28 @@ def login_cli(host: str, port: int, username: str, timeout: float, cafile: str |
                             print('Usage: /msg USER TEXT')
                             continue
                         ack = client.send_private(recipient, text)
+                        if ack.header['status'] == 'queued':
+                            print(f'{recipient} is offline; message queued for delivery at next login.')
+                        else:
+                            print(f'Accepted: {ack.header["message_id"]}')
+                    elif command == '/ping':
+                        print(f'PONG in {client.ping():.1f} ms')
+                    elif command.startswith('/join ') or command.startswith('/leave '):
+                        verb, _, room = command.partition(' ')
+                        room = room.strip()
+                        members = client.join_room(room) if verb == '/join' else client.leave_room(room)
+                        print(f'{"Joined" if verb == "/join" else "Left"} #{room}; '
+                              f'members: {", ".join(members) or "(empty)"}')
+                    elif command == '/room' or command.startswith('/room '):
+                        room, separator, text = command[6:].partition(' ')
+                        if not separator or not text:
+                            print('Usage: /room ROOM TEXT')
+                            continue
+                        ack = client.send_room(room, text)
                         print(f'Accepted: {ack.header["message_id"]}')
+                    elif command == '/history' or command.startswith('/history '):
+                        room = command[9:].strip() or None
+                        print(format_history(client.history(room), room))
                     elif command == '/all':
                         print('Usage: /all TEXT')
                     elif command.startswith('/all '):
